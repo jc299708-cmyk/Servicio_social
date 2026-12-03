@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Carrito · Seguimiento</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root { --bg:#fff; --txt:#1c2a24; --mut:#5d6b64; --ok:#12805c; --warn:#c2410c; --line:#dfe6e2; --acc:#0b6b4f; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#17211d; --txt:#eef3f0; --mut:#9fb1a8; --line:#2c3b35; --acc:#3ddc97; --ok:#3ddc97; } }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--txt); }
+  #mapa { position:fixed; inset:0; }
+  .panel { position:fixed; z-index:1000; left:12px; right:12px; bottom:calc(12px + env(safe-area-inset-bottom,0px));
+    max-width:440px; background:var(--bg); border-radius:14px; padding:14px 16px; box-shadow:0 4px 18px rgba(0,0,0,.25); }
+  .estado { display:flex; align-items:center; gap:8px; font-weight:600; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--mut); }
+  .dot.vivo { background:var(--ok); box-shadow:0 0 0 4px rgba(18,128,92,.2); }
+  .dot.perdido { background:var(--warn); }
+  .datos { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:12px 0 10px; }
+  .datos b { display:block; font-size:28px; line-height:1.1; font-variant-numeric:tabular-nums; }
+  .datos span { font-size:13px; color:var(--mut); }
+  .barra { height:8px; background:var(--line); border-radius:4px; overflow:hidden; }
+  .barra i { display:block; height:100%; width:0; background:var(--acc); transition:width .4s; }
+  .meta { display:flex; justify-content:space-between; font-size:13px; color:var(--mut); margin-top:6px; }
+  .botones { display:flex; gap:8px; margin-top:12px; }
+  button { font:inherit; font-size:14px; padding:9px 12px; border-radius:9px; border:1px solid var(--line); background:var(--bg); color:var(--txt); cursor:pointer; }
+  button:focus-visible { outline:3px solid var(--acc); outline-offset:2px; }
+  button.activo { background:var(--acc); color:#fff; border-color:var(--acc); }
+  .carrito { width:34px; height:34px; }
+  .carrito .flecha { width:34px; height:34px; border-radius:50%; background:#12805c; border:3px solid #fff; box-shadow:0 2px 8px rgba(0,0,0,.5);
+    display:flex; align-items:center; justify-content:center; transition:transform .5s linear; }
+  .carrito .flecha::after { content:""; border-left:6px solid transparent; border-right:6px solid transparent; border-bottom:12px solid #fff; transform:translateY(-1px); }
+  /* Vista del carrito (celular con GPS) */
+  body.modo-carrito .panel { top:12px; bottom:auto; }
+  .gran { width:100%; padding:16px; font-size:18px; font-weight:600; }
+  @media (prefers-reduced-motion: reduce) { * { transition:none !important; } }
+</style>
+</head>
+<body>
+<div id="mapa"></div>
+<div class="panel" id="panel">
+  <div class="estado"><span class="dot" id="dot"></span><span id="estado">Esperando al carrito…</span></div>
+  <div class="datos">
+    <div><b id="vel">0</b><span>km/h</span></div>
+    <div><b id="km">0.000</b><span>km recorridos</span></div>
+  </div>
+  <div class="barra"><i id="prog"></i></div>
+  <div class="meta"><span id="metaTxt">Meta: 1 km</span><span id="ult"></span></div>
+  <div class="botones" id="botones">
+    <button id="seguir" class="activo" aria-pressed="true">Seguir carrito</button>
+    <button id="reiniciar">Reiniciar prueba</button>
+  </div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const META_KM = 1;
+const esCarrito = location.pathname.startsWith('/carrito');
+const demo = new URLSearchParams(location.search).has('demo');
+const socket = io();
+const $ = (id) => document.getElementById(id);
+
+/* ---------- Mapa ---------- */
+const mapa = L.map('mapa', { zoomControl:false }).setView([25.8460, -97.5130], 17); // ajusta con el primer GPS
+L.control.zoom({ position:'topright' }).addTo(mapa);
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  { maxZoom:20, maxNativeZoom:19, attribution:'Imagery © Esri' }).addTo(mapa);
+L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+  { maxZoom:20, maxNativeZoom:19 }).addTo(mapa);
+
+const trazo = L.polyline([], { color:'#38bdf8', weight:5, opacity:.9 }).addTo(mapa);
+const precision = L.circle([0,0], { radius:0, color:'#12805c', weight:1, fillOpacity:.12 });
+let marcador = null, siguiendo = true, ultimaT = 0;
+
+function iconoCarrito() {
+  return L.divIcon({ className:'carrito', html:'<div class="flecha" id="flecha"></div>', iconSize:[34,34], iconAnchor:[17,17] });
+}
+
+function dibujar({ punto, km, nuevo }) {
+  const ll = [punto.lat, punto.lng];
+  if (!marcador) { marcador = L.marker(ll, { icon:iconoCarrito() }).addTo(mapa); precision.addTo(mapa); mapa.setView(ll, 19); }
+  marcador.setLatLng(ll);
+  precision.setLatLng(ll).setRadius(punto.acc || 0);
+  if (punto.rumbo != null && !isNaN(punto.rumbo)) { const f = $('flecha'); if (f) f.style.transform = `rotate(${punto.rumbo}deg)`; }
+  if (nuevo) trazo.addLatLng(ll);
+  if (siguiendo) mapa.panTo(ll, { animate:true, duration:.6 });
+  ultimaT = Date.now();
+  $('vel').textContent = Math.round(punto.vel);
+  $('km').textContent = km.toFixed(3);
+  $('prog').style.width = Math.min(100, (km / META_KM) * 100) + '%';
+  $('metaTxt').textContent = km >= META_KM ? '¡Meta de 1 km alcanzada!' : `Faltan ${(META_KM - km).toFixed(3)} km`;
+}
+
+socket.on('estado', (e) => {
+  trazo.setLatLngs(e.track);
+  if (marcador) { mapa.removeLayer(marcador); marcador = null; }
+  $('vel').textContent = '0'; $('km').textContent = e.km.toFixed(3); $('prog').style.width = Math.min(100, e.km / META_KM * 100) + '%';
+  if (e.ultima) dibujar({ punto:e.ultima, km:e.km, nuevo:false });
+});
+socket.on('pos', dibujar);
+
+setInterval(() => {   // indicador de señal
+  const seg = (Date.now() - ultimaT) / 1000;
+  const dot = $('dot');
+  if (!ultimaT) return;
+  if (seg < 6) { dot.className = 'dot vivo'; $('estado').textContent = 'En vivo'; $('ult').textContent = ''; }
+  else { dot.className = 'dot perdido'; $('estado').textContent = 'Sin señal del carrito'; $('ult').textContent = `hace ${Math.round(seg)} s`; }
+}, 1000);
+
+$('seguir').onclick = (e) => { siguiendo = !siguiendo; e.target.classList.toggle('activo', siguiendo); e.target.setAttribute('aria-pressed', siguiendo); };
+$('reiniciar').onclick = () => { if (confirm('¿Borrar el recorrido y reiniciar el conteo?')) socket.emit('reiniciar'); };
+mapa.on('dragstart', () => { siguiendo = false; $('seguir').classList.remove('activo'); });
+
+/* ---------- Modo carrito: envía el GPS del celular ---------- */
+if (esCarrito) {
+  document.body.classList.add('modo-carrito');
+  document.title = 'Carrito · Enviando GPS';
+  const b = document.createElement('button');
+  b.className = 'gran'; b.textContent = 'Iniciar envío de GPS';
+  $('botones').prepend(b);
+  let watchId = null, wake = null;
+
+  const enviar = (c) => socket.emit('pos', { lat:c.latitude, lng:c.longitude, acc:c.accuracy, speed:c.speed, heading:c.heading, t:Date.now() });
+
+  b.onclick = async () => {
+    if (watchId !== null || window.demoTimer) { // detener
+      navigator.geolocation.clearWatch(watchId); watchId = null; clearInterval(window.demoTimer); window.demoTimer = null;
+      b.textContent = 'Iniciar envío de GPS'; if (wake) wake.release(); return;
+    }
+    if (demo) { simular(); b.textContent = 'Detener simulación'; return; }
+    if (!navigator.geolocation) return alert('Este navegador no tiene GPS.');
+    if (!window.isSecureContext) alert('El GPS del celular solo funciona con HTTPS. Usa el túnel (cloudflared) como indica el README.');
+    try { wake = await navigator.wakeLock.request('screen'); } catch (_) {}
+    watchId = navigator.geolocation.watchPosition(enviar,
+      (err) => alert('No se pudo leer el GPS: ' + err.message),
+      { enableHighAccuracy:true, maximumAge:0, timeout:10000 });
+    b.textContent = 'Detener envío';
+  };
+
+  // Simulador para probar sin salir (agrega ?demo a /carrito): ~1 km en un rectángulo
+  function simular() {
+    const o = { lat:25.8460, lng:-97.5130 }, w = 0.0016, h = 0.0014; // ≈160 m x 155 m por lado
+    const esq = [[0,0],[0,w],[h,w],[h,0],[0,0]];
+    let i = 0, f = 0;
+    window.demoTimer = setInterval(() => {
+      const a = esq[i], c = esq[i+1];
+      const lat = o.lat + a[0] + (c[0]-a[0])*f, lng = o.lng + a[1] + (c[1]-a[1])*f;
+      const rumbo = (Math.atan2(c[1]-a[1], c[0]-a[0]) * 180/Math.PI + 360) % 360;
+      enviar({ latitude:lat, longitude:lng, accuracy:5, speed:4.2, heading:(90 - rumbo + 360) % 360 });
+      f += 0.05; if (f >= 1) { f = 0; i = (i + 1) % 4; }
+    }, 1000);
+  }
+}
+</script>
+</body>
+</html>
